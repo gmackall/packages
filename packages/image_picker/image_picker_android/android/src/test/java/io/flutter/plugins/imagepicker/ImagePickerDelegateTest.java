@@ -677,6 +677,44 @@ public class ImagePickerDelegateTest {
   }
 
   @Test
+  public void onActivityResult_imageCopyFails_reportsNoValidImageUri() {
+    assertImageCopyError(
+        ImagePickerDelegate.REQUEST_CODE_CHOOSE_IMAGE_FROM_GALLERY, "no_valid_image_uri");
+  }
+
+  @Test
+  public void onActivityResult_multiImageCopyFails_reportsMissingValidImageUri() {
+    setupMockClipData();
+    when(mockIntent.getData()).thenReturn(null);
+    assertImageCopyError(
+        ImagePickerDelegate.REQUEST_CODE_CHOOSE_MULTI_IMAGE_FROM_GALLERY,
+        "missing_valid_image_uri");
+  }
+
+  private void assertImageCopyError(int requestCode, String expectedCode) {
+    when(mockFileUtils.getPathFromUri(any(Context.class), any(Uri.class))).thenReturn(null);
+    List<String> errors = new ArrayList<>();
+    ImagePickerDelegate delegate =
+        createDelegateWithPendingCallbackAndOptions(
+            ResultCompat.asCompatCallback(
+                reply -> {
+                  assertTrue(reply.isFailure());
+                  errors.add(((FlutterError) reply.exceptionOrNull()).getCode());
+                  return null;
+                }),
+            DEFAULT_IMAGE_OPTIONS,
+            null);
+
+    delegate.onActivityResult(requestCode, Activity.RESULT_OK, mockIntent);
+    ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
+    verify(mockExecutor).execute(task.capture());
+    task.getValue().run();
+
+    verify(mockFileUtils).getPathFromUri(eq(mockActivity), any(Uri.class));
+    assertEquals(List.of(expectedCode), errors);
+  }
+
+  @Test
   public void onActivityResult_whenVideoPickedFromGallery_nullUri_finishesWithNoValidUriError() {
     setupMockClipDataNullUri();
 
