@@ -26,12 +26,14 @@ package io.flutter.plugins.imagepicker;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
+import android.database.SQLException;
 import android.net.Uri;
-import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import io.flutter.Log;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -58,23 +60,33 @@ class FileUtils {
    *
    * <p>If the original file name is unknown, a predefined "image_picker" filename is used and the
    * file extension is deduced from the mime type (with fallback to ".jpg" in case of failure).
+   *
+   * @return the path to the copy, or null if the copy failed or was shorter than the reported size.
    */
+  @Nullable
   String getPathFromUri(final Context context, final Uri uri) {
-    try (InputStream inputStream = context.getContentResolver().openInputStream(uri)) {
+    File targetDirectory = null;
+    File outputFile = null;
+    ContentResolver resolver = context.getContentResolver();
+    try (InputStream inputStream = resolver.openInputStream(uri)) {
       if (inputStream == null) {
         // `ContentResolver#openInputStream()` returns null when the provider cannot serve the
         // item (for example after the provider crashed, or for a cloud-only photo it could not
-        // fetch). Treat it like any other unreadable item: no path, so the caller reports
-        // `missing_valid_image_uri` instead of crashing on the null stream.
+        // fetch). Treat it like any other unreadable item so the caller reports an error.
         return null;
       }
-      String uuid = UUID.randomUUID().toString();
-      File targetDirectory = new File(context.getCacheDir(), uuid);
-      targetDirectory.mkdir();
-      // TODO(SynSzakala) according to the docs, `deleteOnExit` does not work reliably on Android;
-      // we should preferably just clear the picked files after the app startup.
-      targetDirectory.deleteOnExit();
-      String fileName = getImageName(context, uri);
+      String fileName = null;
+      long expectedSize = 0;
+      try (Cursor cursor = queryFileMetadata(resolver, uri)) {
+        if (cursor != null && cursor.moveToFirst()) {
+          // A malformed value in one column should not prevent reading the other.
+          fileName = getDisplayName(cursor);
+          expectedSize = getExpectedSize(cursor);
+        }
+      } catch (RuntimeException e) {
+        // Some providers allow reading the stream but not querying its metadata.
+      }
+
       String extension = getImageExtension(context, uri);
 
       if (fileName == null) {
@@ -84,29 +96,41 @@ class FileUtils {
       } else if (extension != null) {
         fileName = getBaseName(fileName) + extension;
       }
-      String filePath = new File(targetDirectory, fileName).getPath();
-      File outputFile = saferOpenFile(filePath, targetDirectory.getCanonicalPath());
-      try (OutputStream outputStream = new FileOutputStream(outputFile)) {
-        copy(inputStream, outputStream);
-        return outputFile.getPath();
+      File directory = new File(context.getCacheDir(), UUID.randomUUID().toString());
+      if (!directory.mkdir()) {
+        return null;
       }
-    } catch (IOException e) {
-      // If closing the output stream fails, we cannot be sure that the
-      // target file was written in full. Flushing the stream merely moves
-      // the bytes into the OS, not necessarily to the file.
-      return null;
-    } catch (SecurityException e) {
-      // Calling `ContentResolver#openInputStream()` has been reported to throw a
-      // `SecurityException` on some devices in certain circumstances. Instead of crashing, we
-      // return `null`.
-      //
-      // See https://github.com/flutter/flutter/issues/100025 for more details.
-      return null;
-    } catch (IllegalArgumentException e) {
-      // This is likely a result of an IllegalArgumentException that we have thrown in
-      // saferOpenFile(). TODO(gmackall): surface this error in dart.
+      targetDirectory = directory;
+      String filePath = new File(targetDirectory, fileName).getPath();
+      outputFile = saferOpenFile(filePath, targetDirectory.getCanonicalPath());
+      try (OutputStream outputStream = new FileOutputStream(outputFile)) {
+        // A cloud provider can signal EOF instead of throwing when a download fails. Only reject
+        // short reads: providers may omit the size, report zero, or send more bytes than expected.
+        long bytesCopied = copy(inputStream, outputStream);
+        if (bytesCopied < expectedSize) {
+          Log.w(
+              "FileUtils",
+              "Incomplete copy: received " + bytesCopied + " of " + expectedSize + " bytes.");
+          throw new EOFException();
+        }
+      }
+    } catch (IOException | SecurityException | IllegalArgumentException e) {
+      // openInputStream can throw SecurityException
+      // (https://github.com/flutter/flutter/issues/100025),
+      // and saferOpenFile can throw IllegalArgumentException. Even a failure when closing a stream
+      // can leave an incomplete file in the cache.
+      if (outputFile != null) {
+        outputFile.delete();
+      }
+      if (targetDirectory != null) {
+        targetDirectory.delete();
+      }
       return null;
     }
+    // TODO(SynSzakala) according to the docs, `deleteOnExit` does not work reliably on Android;
+    // we should preferably just clear the picked files after the app startup.
+    targetDirectory.deleteOnExit();
+    return outputFile.getPath();
   }
 
   /**
@@ -170,30 +194,44 @@ class FileUtils {
     return f;
   }
 
-  /**
-   * @return name of the image provided by ContentResolver; this may be null.
-   */
-  private static String getImageName(Context context, Uri uriImage) {
-    try (Cursor cursor = queryImageName(context, uriImage)) {
-      if (cursor == null || !cursor.moveToFirst() || cursor.getColumnCount() < 1) return null;
-      String unsanitizedImageName = cursor.getString(0);
-      return sanitizeFilename(unsanitizedImageName);
+  private static @Nullable Cursor queryFileMetadata(ContentResolver resolver, Uri uri) {
+    try {
+      return resolver.query(
+          uri, new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+    } catch (IllegalArgumentException | UnsupportedOperationException | SQLException e) {
+      // Preserve the original name for providers that reject the size column.
+      return resolver.query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null);
     }
   }
 
-  private static Cursor queryImageName(Context context, Uri uriImage) {
-    return context
-        .getContentResolver()
-        .query(uriImage, new String[] {MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null);
+  private static @Nullable String getDisplayName(Cursor cursor) {
+    try {
+      int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+      return index >= 0 && !cursor.isNull(index) ? sanitizeFilename(cursor.getString(index)) : null;
+    } catch (RuntimeException ignored) {
+      return null;
+    }
   }
 
-  private static void copy(InputStream in, OutputStream out) throws IOException {
+  private static long getExpectedSize(Cursor cursor) {
+    try {
+      int index = cursor.getColumnIndex(OpenableColumns.SIZE);
+      return index >= 0 && !cursor.isNull(index) ? cursor.getLong(index) : 0;
+    } catch (RuntimeException ignored) {
+      return 0;
+    }
+  }
+
+  private static long copy(InputStream in, OutputStream out) throws IOException {
     final byte[] buffer = new byte[4 * 1024];
+    long total = 0;
     int bytesRead;
     while ((bytesRead = in.read(buffer)) != -1) {
       out.write(buffer, 0, bytesRead);
+      total += bytesRead;
     }
     out.flush();
+    return total;
   }
 
   private static String getBaseName(String fileName) {

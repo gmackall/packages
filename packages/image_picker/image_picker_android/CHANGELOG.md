@@ -1,3 +1,8 @@
+## 0.8.13+27
+
+* Fixes gallery picks returning a partial file when a content provider's stream
+  ends before the reported file size.
+
 ## 0.8.13+26
 
 * Grants URI permissions explicitly on the photo and video capture intents, as
