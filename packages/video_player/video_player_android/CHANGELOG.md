@@ -1,3 +1,7 @@
+## 2.13.2
+
+* Fixes a [bug](https://github.com/flutter/flutter/issues/177167) where a hidden platform view video surface could reappear over other content after backgrounding and resuming the app.
+
 ## 2.13.1
 
 * Avoids eager `PlatformViewVideoPlayer` and `TextureVideoPlayer` class loading in `VideoPlayerPlugin`'s constructor to fix a cold startup regression.
